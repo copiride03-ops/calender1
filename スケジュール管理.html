@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>月選択式予定カレンダー（クラウド同期対応）</title>
+  <style>
+    body { font-family: sans-serif; text-align: center; }
+    table { border-collapse: collapse; margin: 20px auto; }
+    th, td { border: 1px solid #ccc; padding: 5px; width: 120px; height: 100px; vertical-align: top; position: relative; }
+    th { background-color: #f0f0f0; }
+    .weekday-row th { height: 60px; font-size: 18px; background-color: #e0f7fa; color: #00796b; }
+    .today { background-color: #ffeeba; }
+    .tag { font-size: 12px; background: #dff0d8; padding: 2px 4px; margin: 2px; border-radius: 4px; display: inline-block; }
+    .note { font-size: 11px; margin-top: 5px; color: #555; white-space: pre-wrap; text-align: left; }
+    select, input[type="text"] { margin: 10px; padding: 6px 8px; }
+    button { padding: 6px 10px; margin: 6px 4px; }
+    .modal, .overlay { display: none; position: fixed; z-index: 10; }
+    .modal { top: 30%; left: 50%; transform: translate(-50%, -30%); background: white; border: 1px solid #ccc; padding: 20px; box-shadow: 0 0 10px rgba(0,0,0,0.3); }
+    .overlay { top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 5; }
+    #status { font-size: 12px; color: #00897b; min-height: 1.2em; }
+    .toolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:center; }
+    .toolbar label { font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>📅 月選択式予定カレンダー</h1>
+
+  <div class="toolbar">
+    <label for="monthSelect">表示する月:</label>
+    <select id="monthSelect"></select>
+
+    <!-- ★ クラウド同期UI -->
+    <label for="syncKey">同期キー:</label>
+    <input type="text" id="syncKey" placeholder="例: my-family-2025">
+    <button id="btnLoad">クラウド読込</button>
+    <button id="btnSave">クラウド保存</button>
+    <label><input type="checkbox" id="autoSync"> 自動同期（保存のたびにアップロード）</label>
+  </div>
+
+  <div id="status"></div>
+  <div id="calendarArea"></div>
+
+  <!-- モーダル -->
+  <div class="overlay" id="overlay"></div>
+  <div class="modal" id="modal">
+    <h3 id="modal-date">予定追加</h3>
+    <label>タグ（例：年休）:</label><br>
+    <input type="text" id="tagInput"><br><br>
+    <label>詳細メモ:</label><br>
+    <textarea id="noteInput" rows="4" cols="30"></textarea><br><br>
+    <button id="btnModalSave">保存</button>
+    <button id="btnModalCancel">キャンセル</button>
+  </div>
+
+  <script>
+    // ====== 設定（あなたのGASウェブアプリURLを埋め込み済み）======
+    const GAS_ENDPOINT = 'https://script.google.com/macros/s/AKfycbxpvRDSXFaTv-2fGJSa7qmUDA0YmV3dS3pGXvo-d_J3MVPa8TD3e2GPZ8SbeowBAZcK/exec';
+    // ================================================
+
+    const monthSelect = document.getElementById("monthSelect");
+    const calendarArea = document.getElementById("calendarArea");
+    const modal = document.getElementById("modal");
+    const overlay = document.getElementById("overlay");
+    const modalDate = document.getElementById("modal-date");
+    const tagInput = document.getElementById("tagInput");
+    const noteInput = document.getElementById("noteInput");
+    const btnModalSave = document.getElementById("btnModalSave");
+    const btnModalCancel = document.getElementById("btnModalCancel");
+
+    // cloud sync UI
+    const syncKeyInput = document.getElementById("syncKey");
+    const btnLoad = document.getElementById("btnLoad");
+    const btnSave = document.getElementById("btnSave");
+    const autoSyncChk = document.getElementById("autoSync");
+    const statusEl = document.getElementById("status");
+
+    let selectedDateKey = "";
+    let selectedMonthKey = "";
+    let scheduleData = {};
+    let startYear = 2025;
+    let startMonth = 10;
+    let monthsList = [];
+
+    const today = new Date();
+
+    // ====== 便利関数 ======
+    const pad = (n) => (n < 10 ? "0" + n : n);
+    const setStatus = (msg) => { statusEl.textContent = msg || ""; };
+
+    function generateMonthList() {
+      for (let i = 0; i < 13; i++) {
+        const y = startYear + Math.floor((startMonth - 1 + i) / 12);
+        const m = ((startMonth - 1 + i) % 12) + 1;
+        const key = `${y}-${pad(m)}`;
+        monthsList.push(key);
+        const option = document.createElement("option");
+        option.value = key;
+        option.textContent = `${y}年${m}月`;
+        monthSelect.appendChild(option);
+      }
+    }
+
+    function checkMonthEnd() {
+      const now = new Date();
+      const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+      if (now.getDate() === lastDay) {
+        const last = monthsList[monthsList.length - 1];
+        const [y, m] = last.split("-").map(Number);
+        const nextDate = new Date(y, m, 1);
+        nextDate.setMonth(nextDate.getMonth() + 1);
+        const nextKey = `${nextDate.getFullYear()}-${pad(nextDate.getMonth() + 1)}`;
+        if (!monthsList.includes(nextKey)) {
+          monthsList.push(nextKey);
+          const option = document.createElement("option");
+          option.value = nextKey;
+          option.textContent = `${nextDate.getFullYear()}年${nextDate.getMonth() + 1}月`;
+          monthSelect.appendChild(option);
+        }
+      }
+    }
+
+    function generateCalendar(year, month) {
+      calendarArea.innerHTML = "";
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const weekdayRow = document.createElement("tr");
+      weekdayRow.className = "weekday-row";
+      weekdayRow.innerHTML = `<th>日</th><th>月</th><th>火</th><th>水</th><th>木</th><th>金</th><th>土</th>`;
+      thead.appendChild(weekdayRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      const firstDay = new Date(year, month - 1, 1);
+      const lastDay = new Date(year, month, 0);
+      const startDay = firstDay.getDay();
+      const totalDays = lastDay.getDate();
+
+      const keyPrefix = `schedule-${year}-${pad(month)}`;
+      scheduleData[keyPrefix] = JSON.parse(localStorage.getItem(keyPrefix) || "{}");
+
+      let row = document.createElement("tr");
+      for (let i = 0; i < startDay; i++) {
+        row.appendChild(document.createElement("td"));
+      }
+
+      for (let day = 1; day <= totalDays; day++) {
+        const cell = document.createElement("td");
+        cell.textContent = day;
+        const key = `${year}-${pad(month)}-${day}`;
+        cell.onclick = () => openModal(keyPrefix, key, year, month, day);
+
+        if (year === today.getFullYear() && month === today.getMonth() + 1 && day === today.getDate()) {
+          cell.classList.add("today");
+        }
+
+        const data = scheduleData[keyPrefix][key];
+        if (data) {
+          if (data.tag) {
+            const tag = document.createElement("div");
+            tag.className = "tag";
+            tag.textContent = data.tag;
+            cell.appendChild(tag);
+          }
+          if (data.note) {
+            const note = document.createElement("div");
+            note.className = "note";
+            note.textContent = data.note;
+            cell.appendChild(note);
+          }
+        }
+
+        row.appendChild(cell);
+        if ((startDay + day) % 7 === 0 || day === totalDays) {
+          tbody.appendChild(row);
+          row = document.createElement("tr");
+        }
+      }
+
+      table.appendChild(tbody);
+      calendarArea.appendChild(table);
+    }
+
+    function openModal(prefix, key, year, month, day) {
+      selectedDateKey = key;
+      selectedMonthKey = prefix;
+      modalDate.textContent = `${year}年${month}月${day}日の予定`;
+      const data = scheduleData[prefix][key] || {};
+      tagInput.value = data.tag || "";
+      noteInput.value = data.note || "";
+      modal.style.display = "block";
+      overlay.style.display = "block";
+    }
+
+    function closeModal() {
+      modal.style.display = "none";
+      overlay.style.display = "none";
+    }
+
+    function saveScheduleLocal() {
+      scheduleData[selectedMonthKey][selectedDateKey] = {
+        tag: tagInput.value,
+        note: noteInput.value
+      };
+      localStorage.setItem(selectedMonthKey, JSON.stringify(scheduleData[selectedMonthKey]));
+      const [y, m] = selectedMonthKey.split("-").map(Number);
+      generateCalendar(y, m);
+    }
+
+    // ====== ここからクラウド同期ロジック ======
+    function getAllLocalSchedules() {
+      const all = {};
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('schedule-')) {
+          try { all[k] = JSON.parse(localStorage.getItem(k) || '{}'); } catch (_) {}
+        }
+      }
+      return all;
+    }
+
+    function loadAllToLocal(all) {
+      if (!all || typeof all !== 'object') return;
+      for (const k of Object.keys(all)) {
+        localStorage.setItem(k, JSON.stringify(all[k] || {}));
+      }
+      // 再描画
+      const [y, m] = monthSelect.value.split("-").map(Number);
+      generateCalendar(y, m);
+    }
+
+    async function loadFromCloud() {
+      const key = (syncKeyInput.value || '').trim();
+      if (!key) { setStatus('同期キーを入力してください'); return; }
+      setStatus('クラウドから読み込み中…');
+      try {
+        const res = await fetch(`${GAS_ENDPOINT}?key=${encodeURIComponent(key)}`, { method:'GET' });
+        const json = await res.json();
+        if (json.ok) {
+          loadAllToLocal(json.data);
+          localStorage.setItem('calendar-sync-key', key);
+          setStatus('クラウド読込完了');
+        } else {
+          setStatus('読込エラー: ' + (json.error || ''));
+        }
+      } catch (e) {
+        setStatus('通信エラー: ' + e);
+      }
+    }
+
+    async function saveToCloud() {
+      const key = (syncKeyInput.value || '').trim();
+      if (!key) { setStatus('同期キーを入力してください'); return; }
+      setStatus('クラウドへ保存中…');
+      try {
+        const data = getAllLocalSchedules();
+        const res = await fetch(GAS_ENDPOINT, {
+          method:'POST',
+          headers: { 'Content-Type':'application/json' },
+          body: JSON.stringify({ key, data })
+        });
+        const json = await res.json();
+        if (json.ok) {
+          localStorage.setItem('calendar-sync-key', key);
+          setStatus('クラウド保存完了');
+        } else {
+          setStatus('保存エラー: ' + (json.error || ''));
+        }
+      } catch (e) {
+        setStatus('通信エラー: ' + e);
+      }
+    }
+    // ====== クラウド同期ここまで ======
+
+    // イベント
+    monthSelect.addEventListener("change", () => {
+      const [y, m] = monthSelect.value.split("-").map(Number);
+      generateCalendar(y, m);
+    });
+
+    btnModalSave.addEventListener('click', async () => {
+      saveScheduleLocal();
+      closeModal();
+      if (autoSyncChk.checked) { await saveToCloud(); }
+    });
+
+    btnModalCancel.addEventListener('click', closeModal);
+    document.getElementById('overlay').addEventListener('click', closeModal);
+
+    btnLoad.addEventListener('click', loadFromCloud);
+    btnSave.addEventListener('click', saveToCloud);
+
+    // 初期化
+    (function init(){
+      generateMonthList();
+      checkMonthEnd();
+      // 直近月を表示
+      const currentKey = `${today.getFullYear()}-${pad(today.getMonth() + 1)}`;
+      monthSelect.value = monthsList.includes(currentKey) ? currentKey : monthsList[0];
+      const [initY, initM] = monthSelect.value.split("-").map(Number);
+      generateCalendar(initY, initM);
+
+      // 同期キーの復元
+      const savedKey = localStorage.getItem('calendar-sync-key') || '';
+      if (savedKey) syncKeyInput.value = savedKey;
+    })();
+  </script>
+</body>
+</html>
